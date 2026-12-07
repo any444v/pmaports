@@ -1,0 +1,1279 @@
+From 51a19f4e01b0078117f5fbb0820186efc6f48f59 Mon Sep 17 00:00:00 2001
+From: Radomir Kovalev <any444v@proton.me>
+Date: Mon, 7 Dec 2026 06:40:59 +0500
+Subject: [PATCH 2/2] goodixqsee: Goodix sensor run by a Qualcomm TrustZone
+ application
+
+Driver for match-on-chip Goodix sensors (GF3208 in the Xiaomi Redmi
+Note 6 Pro) whose images never leave the "goodixfp" trusted application.
+The application is loaded through the Linux TEE subsystem (qcomtee
+QSEECOM), the kernel goodix_fp misc device gives power, reset and the
+interrupt over netlink, and enroll, verify, identify, list, delete and
+clear go to the application with the vendor HAL commands. Prints keep
+the (group, finger) ids of the application. Templates live in the
+application's own storage, which needs the qseefs listener running.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libfprint/drivers/goodixqsee/goodixqsee.c | 1182 +++++++++++++++++++++
+ libfprint/meson.build                     |    2 +
+ meson.build                               |   13 +-
+ 3 files changed, 1194 insertions(+), 3 deletions(-)
+ create mode 100644 libfprint/drivers/goodixqsee/goodixqsee.c
+
+diff --git a/libfprint/drivers/goodixqsee/goodixqsee.c b/libfprint/drivers/goodixqsee/goodixqsee.c
+new file mode 100644
+index 0000000..a723ee6
+--- /dev/null
++++ b/libfprint/drivers/goodixqsee/goodixqsee.c
+@@ -0,0 +1,1182 @@
++/*
++ * Goodix fingerprint sensors behind Qualcomm TrustZone (QSEE)
++ *
++ * On phones such as the Xiaomi Redmi Note 6 Pro (tulip, Goodix GF3208) the
++ * sensor sits on an SPI bus that TrustZone owns. Linux only powers and resets
++ * it and passes its interrupt on: the goodix_fp_spi kernel driver gives
++ * /dev/goodix_fp and one netlink message per interrupt. Capture, templates and
++ * matching are all done by the trusted application "goodixfp", reached through
++ * the kernel's QSEECOM TEE driver: the application is loaded with a session on
++ * /dev/teepriv0 and commands go to a session on the client device /dev/teeN.
++ * The application keeps its templates in files it asks the normal world for;
++ * a supplicant (qseefs, listeners 10 and 28672) has to be running for SAVE.
++ *
++ * So this is a match-on-chip driver: a print holds the application's group id
++ * and finger id, nothing else. The commands, their payloads and the interrupt
++ * handling are those of the vendor HAL (libgf_hal.so, libgf_ca.so).
++ *
++ * ENROLL wants a hw_auth_token from gatekeeper, HMAC-signed with a key the
++ * HAL fetches from keymaster. Nobody gives the application that key here, so
++ * its key stays all zero and the token is signed with zeros.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#define FP_COMPONENT "goodixqsee"
++
++#include "drivers_api.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <glib-unix.h>
++#include <linux/netlink.h>
++#include <linux/tee.h>
++
++#define GOODIXQSEE_APP "goodixfp"
++#define TEE_SUPP_DEV "/dev/teepriv0"
++#define TEE_IMPL_ID_QSEECOM 5
++
++/* goodix_fp_spi */
++#define GF_IOC_MAGIC 'g'
++#define GF_IOC_INIT _IOR (GF_IOC_MAGIC, 0, guint8) /* answers the netlink protocol */
++#define GF_IOC_RESET _IO (GF_IOC_MAGIC, 2)
++#define GF_IOC_ENABLE_IRQ _IO (GF_IOC_MAGIC, 3)
++#define GF_IOC_DISABLE_IRQ _IO (GF_IOC_MAGIC, 4)
++#define GF_IOC_ENABLE_POWER _IO (GF_IOC_MAGIC, 7)
++#define GF_IOC_DISABLE_POWER _IO (GF_IOC_MAGIC, 8)
++#define GF_NETLINK_PROTO 25
++#define GF_NET_EVENT_IRQ 1
++
++/*
++ * Every command is a request (0x40 bytes: token, class, ms since midnight,
++ * command, payload address, payload length), a response (status first) and a
++ * payload whose physical address the kernel patches into the request.
++ * Payloads start with a 0x60 byte common part.
++ */
++#define REQ_LEN 0x40
++#define RSP_LEN 0x40
++#define PAYLOAD_ADDR_OFF 0x14
++#define HDR_LEN 0x60
++
++enum {
++  GF_CMD_DETECT_SENSOR    = 1000,
++  GF_CMD_INIT             = 1001,
++  GF_CMD_INIT_FINISHED    = 1005,
++  GF_CMD_PRE_ENROLL       = 1006,
++  GF_CMD_ENROLL           = 1007,
++  GF_CMD_POST_ENROLL      = 1008,
++  GF_CMD_CANCEL           = 1009,
++  GF_CMD_AUTHENTICATE     = 1010,
++  GF_CMD_SAVE             = 1012,
++  GF_CMD_REMOVE           = 1013,
++  GF_CMD_SET_ACTIVE_GROUP = 1014,
++  GF_CMD_ENUMERATE        = 1015,
++  GF_CMD_IRQ              = 1016,
++  GF_CMD_SCREEN_ON        = 1017,
++};
++
++#define GF_DETECT_LEN 392
++#define GF_INIT_LEN 200
++#define GF_INIT_FINISHED_LEN 100
++#define GF_PRE_ENROLL_LEN 104
++#define GF_ENROLL_LEN 176
++#define GF_AUTHENTICATE_LEN 0x78
++#define GF_SAVE_LEN 108
++#define GF_REMOVE_LEN 188
++#define GF_GROUP_LEN 100
++#define GF_ENUMERATE_LEN 180
++#define GF_MAX_FINGERS 10
++
++/* gf_error, in the order of the GF_ERROR_ names in libgf_hal.so */
++enum {
++  GF_ERROR_NO_SPACE              = 1004,
++  GF_ERROR_REACH_FINGERS_UPLIMIT = 1005,
++  GF_ERROR_NOT_MATCH             = 1006,
++  GF_ERROR_TIMEOUT               = 1008,
++  GF_ERROR_PREPROCESS_FAILED     = 1009,
++  GF_ERROR_ACQUIRED_PARTIAL      = 1011,
++  GF_ERROR_ACQUIRED_IMAGER_DIRTY = 1012,
++  GF_ERROR_DUPLICATE_FINGER      = 1013,
++  GF_ERROR_DUPLICATE_AREA        = 1045,
++  GF_ERROR_INVALID_FINGER_PRESS  = 1052,
++  GF_ERROR_BIO_ASSAY_FAIL        = 1054,
++  GF_ERROR_MATCH_FAIL_AND_RETRY  = 1064,
++  GF_ERROR_FINGER_NOT_LEAVE      = 1065,
++};
++
++/*
++ * GF_CMD_IRQ (hal_milan_f_series_irq). The HAL zeroes the payload and sets a
++ * few fields; the application answers the interrupt type (bits) and the
++ * operation it belongs to. The step says what to do: 1 a new interrupt, 2 read
++ * the image now (on finger down while enrolling or authenticating); when the
++ * application answers 4 or 5 it wants the same buffer back once more.
++ */
++#define IRQ_LEN 0x36a20
++#define IRQ_TYPE 0x60
++#define IRQ_OP 0x64
++#define IRQ_GID 0x36764
++#define IRQ_FID 0x36768
++#define IRQ_REMAINING 0x3676c /* u16: enroll samples still wanted */
++#define IRQ_STEP 0x36a18
++
++#define IRQ_FINGER_DOWN (1u << 1)
++#define IRQ_FINGER_UP (1u << 2)
++#define IRQ_IMAGE (1u << 7)
++#define IRQ_RESET (1u << 8)
++
++#define GOODIXQSEE_GROUP 0
++#define GOODIXQSEE_ENROLL_SAMPLES 12
++
++struct _FpiDeviceGoodixQsee
++{
++  FpDevice parent;
++
++  int      gf_fd;   /* /dev/goodix_fp */
++  int      nl_fd;   /* its interrupts */
++  int      supp_fd; /* /dev/teepriv0: its session keeps the application loaded */
++  int      cli_fd;  /* /dev/teeN: commands */
++  guint32  session;
++  guint32  token;
++  guint    nl_watch;
++  guint8  *irq_buf;
++
++  gboolean armed;   /* ENROLL or AUTHENTICATE waits for touches */
++  gint     enroll_stage;
++};
++
++G_DECLARE_FINAL_TYPE (FpiDeviceGoodixQsee, fpi_device_goodixqsee, FPI, DEVICE_GOODIXQSEE, FpDevice)
++G_DEFINE_TYPE (FpiDeviceGoodixQsee, fpi_device_goodixqsee, FP_TYPE_DEVICE)
++
++static guint32
++get32 (const guint8 *p, gsize off)
++{
++  guint32 v;
++
++  memcpy (&v, p + off, 4);
++  return GUINT32_FROM_LE (v);
++}
++
++static void
++put32 (guint8 *p, gsize off, guint32 v)
++{
++  v = GUINT32_TO_LE (v);
++  memcpy (p + off, &v, 4);
++}
++
++static GError *
++errno_error (const char *what)
++{
++  int e = errno;
++
++  return fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL, "%s: %s", what, g_strerror (e));
++}
++
++/* TEE shared memory */
++
++typedef struct
++{
++  gint     id;
++  gpointer va;
++  gsize    size;
++} TeeShm;
++
++static gboolean
++tee_shm_alloc (int fd, gsize size, TeeShm *shm, GError **error)
++{
++  struct tee_ioctl_shm_alloc_data data = { .size = size };
++  int shm_fd = ioctl (fd, TEE_IOC_SHM_ALLOC, &data);
++
++  if (shm_fd < 0)
++    {
++      g_propagate_error (error, errno_error ("TEE shared memory"));
++      return FALSE;
++    }
++  shm->va = mmap (NULL, data.size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
++  close (shm_fd);
++  if (shm->va == MAP_FAILED)
++    {
++      g_propagate_error (error, errno_error ("TEE shared memory mmap"));
++      return FALSE;
++    }
++  shm->id = data.id;
++  shm->size = data.size;
++  memset (shm->va, 0, shm->size);
++  return TRUE;
++}
++
++static void
++tee_shm_free (TeeShm *shm)
++{
++  if (shm->va && shm->va != MAP_FAILED)
++    munmap (shm->va, shm->size);
++  shm->va = NULL;
++}
++
++/* An OPEN_SESSION whose only parameter is the application's name. */
++static gboolean
++tee_open_named (int fd, const char *name, guint32 *session, GError **error)
++{
++  struct
++  {
++    struct tee_ioctl_open_session_arg arg;
++    struct tee_ioctl_param            params[1];
++  } s = { 0 };
++  struct tee_ioctl_buf_data bd = { .buf_ptr = (guintptr) &s, .buf_len = sizeof s };
++  TeeShm nm;
++  int ret;
++
++  if (!tee_shm_alloc (fd, 64, &nm, error))
++    return FALSE;
++  g_strlcpy (nm.va, name, nm.size);
++  s.arg.num_params = 1;
++  s.params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
++  s.params[0].b = strlen (name) + 1;
++  s.params[0].c = nm.id;
++  ret = ioctl (fd, TEE_IOC_OPEN_SESSION, &bd);
++  if (ret)
++    g_propagate_error (error, errno_error ("Opening a session with " GOODIXQSEE_APP));
++  tee_shm_free (&nm);
++  if (ret)
++    return FALSE;
++  if (s.arg.ret)
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                   "Opening a session with %s: TEE error 0x%x", name, s.arg.ret);
++      return FALSE;
++    }
++  *session = s.arg.session;
++  return TRUE;
++}
++
++static int
++tee_open_client (void)
++{
++  struct tee_ioctl_version_data v;
++
++  for (int i = 0; i < 8; i++)
++    {
++      g_autofree char *path = g_strdup_printf ("/dev/tee%d", i);
++      int fd = open (path, O_RDWR | O_CLOEXEC);
++
++      if (fd < 0)
++        continue;
++      if (!ioctl (fd, TEE_IOC_VERSION, &v) && v.impl_id == TEE_IMPL_ID_QSEECOM)
++        return fd;
++      close (fd);
++    }
++  errno = ENODEV;
++  return -1;
++}
++
++static guint64
++ms_today (void)
++{
++  struct timespec ts;
++  struct tm tm;
++
++  clock_gettime (CLOCK_REALTIME, &ts);
++  localtime_r (&ts.tv_sec, &tm);
++  return ((guint64) tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) * 1000 +
++         ts.tv_nsec / 1000000;
++}
++
++/*
++ * Send one command: payload (len bytes) goes in and comes back changed.
++ * Returns the application's status (0 or a gf_error), or -1 with error set
++ * when the call itself failed.
++ */
++static gint64
++gf_invoke (FpiDeviceGoodixQsee *self, guint32 cls, guint32 cmd,
++           gpointer payload, gsize len, GError **error)
++{
++  struct
++  {
++    struct tee_ioctl_invoke_arg arg;
++    struct tee_ioctl_param      params[4];
++  } b = { 0 };
++  struct tee_ioctl_buf_data bd = { .buf_ptr = (guintptr) &b, .buf_len = sizeof b };
++  TeeShm sb = { 0 }, pl = { 0 };
++  guint8 *req;
++  guint64 ms = ms_today ();
++  gint64 status = -1;
++
++  if (!tee_shm_alloc (self->cli_fd, REQ_LEN + RSP_LEN, &sb, error))
++    return -1;
++  if (!tee_shm_alloc (self->cli_fd, len, &pl, error))
++    {
++      tee_shm_free (&sb);
++      return -1;
++    }
++  req = sb.va;
++  put32 (req, 0x00, ++self->token);
++  put32 (req, 0x04, cls);
++  put32 (req, 0x08, ms & 0xffffffff);
++  put32 (req, 0x0c, ms >> 32);
++  put32 (req, 0x10, cmd);
++  put32 (req, 0x18, len);
++  memcpy (pl.va, payload, len);
++
++  b.arg.session = self->session;
++  b.arg.num_params = 4;
++  b.params[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT;
++  b.params[0].a = 0;
++  b.params[0].b = REQ_LEN;
++  b.params[0].c = sb.id;
++  b.params[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT;
++  b.params[1].a = REQ_LEN;
++  b.params[1].b = RSP_LEN;
++  b.params[1].c = sb.id;
++  b.params[2].attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT;
++  b.params[2].a = PAYLOAD_ADDR_OFF;
++  b.params[2].b = 4;
++  b.params[3].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
++  b.params[3].a = 0;
++  b.params[3].b = len;
++  b.params[3].c = pl.id;
++
++  if (ioctl (self->cli_fd, TEE_IOC_INVOKE, &bd))
++    {
++      int e = errno;
++
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                   "Command %u: %s", cmd, g_strerror (e));
++    }
++  else
++    {
++      status = get32 (req, REQ_LEN);
++      memcpy (payload, pl.va, len);
++    }
++  tee_shm_free (&pl);
++  tee_shm_free (&sb);
++  return status;
++}
++
++/* A command whose status must be 0. */
++static gboolean
++gf_command (FpiDeviceGoodixQsee *self, guint32 cmd, const char *name,
++            gpointer payload, gsize len, GError **error)
++{
++  gint64 st = gf_invoke (self, 1, cmd, payload, len, error);
++
++  if (st < 0)
++    return FALSE;
++  if (st)
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                   "%s: the sensor's application answered %" G_GINT64_FORMAT, name, st);
++      return FALSE;
++    }
++  return TRUE;
++}
++
++/* A command with only the common part, e.g. CANCEL. */
++static gint64
++gf_simple (FpiDeviceGoodixQsee *self, guint32 cmd)
++{
++  g_autoptr(GError) error = NULL;
++  guint8 pl[HDR_LEN] = { 0 };
++  gint64 st = gf_invoke (self, 1, cmd, pl, sizeof pl, &error);
++
++  if (st)
++    fp_warn ("Command %u: %s (%" G_GINT64_FORMAT ")", cmd,
++             error ? error->message : "failed", st);
++  return st;
++}
++
++static gboolean
++gf_set_group (FpiDeviceGoodixQsee *self, guint32 gid, GError **error)
++{
++  guint8 pl[GF_GROUP_LEN] = { 0 };
++
++  put32 (pl, 0x60, gid);
++  return gf_command (self, GF_CMD_SET_ACTIVE_GROUP, "SET_ACTIVE_GROUP", pl, sizeof pl, error);
++}
++
++/* REMOVE answers how many fingers went (+0x68), then their ids and groups. */
++static gboolean
++gf_remove (FpiDeviceGoodixQsee *self, guint32 gid, guint32 fid, guint *removed, GError **error)
++{
++  guint8 pl[GF_REMOVE_LEN] = { 0 };
++
++  put32 (pl, 0x60, gid);
++  put32 (pl, 0x64, fid);
++  if (!gf_command (self, GF_CMD_REMOVE, "REMOVE", pl, sizeof pl, error))
++    return FALSE;
++  *removed = get32 (pl, 0x68);
++  return TRUE;
++}
++
++/*
++ * ENUMERATE answers a count (+0x60), ten group ids (+0x64) and ten finger
++ * ids (+0x8c) of the active group.
++ */
++static gboolean
++gf_enumerate (FpiDeviceGoodixQsee *self, guint32 *gids, guint32 *fids, guint *count, GError **error)
++{
++  guint8 pl[GF_ENUMERATE_LEN] = { 0 };
++  guint n;
++
++  if (!gf_command (self, GF_CMD_ENUMERATE, "ENUMERATE", pl, sizeof pl, error))
++    return FALSE;
++  n = MIN (get32 (pl, 0x60), GF_MAX_FINGERS);
++  *count = 0;
++  for (guint i = 0; i < n; i++)
++    {
++      guint32 fid = get32 (pl, 0x8c + 4 * i);
++
++      if (!fid)
++        continue;
++      gids[*count] = get32 (pl, 0x64 + 4 * i);
++      fids[*count] = fid;
++      (*count)++;
++    }
++  return TRUE;
++}
++
++/*
++ * hw_auth_token_t as gatekeeper gives it after a PIN: version 0, the
++ * challenge, user id, authenticator id, type HW_AUTH_PASSWORD (big endian),
++ * timestamp in ms (big endian), then an HMAC-SHA256 of all that. 69 bytes.
++ */
++static void
++make_token (guint8 tok[69], guint64 challenge)
++{
++  static const guint8 zero_key[32] = { 0 };
++  g_autoptr(GHmac) hmac = g_hmac_new (G_CHECKSUM_SHA256, zero_key, sizeof zero_key);
++  guint64 user = GUINT64_TO_LE (1), authenticator = 0;
++  guint64 ms = GUINT64_TO_BE (g_get_monotonic_time () / 1000);
++  guint32 type = GUINT32_TO_BE (1);
++  gsize len = 32;
++
++  memset (tok, 0, 69);
++  challenge = GUINT64_TO_LE (challenge);
++  memcpy (tok + 1, &challenge, 8);
++  memcpy (tok + 9, &user, 8);
++  memcpy (tok + 17, &authenticator, 8);
++  memcpy (tok + 25, &type, 4);
++  memcpy (tok + 29, &ms, 8);
++  g_hmac_update (hmac, tok, 37);
++  g_hmac_get_digest (hmac, tok + 37, &len);
++}
++
++/* Prints */
++
++static void
++print_set_id (FpPrint *print, guint32 gid, guint32 fid)
++{
++  fpi_print_set_type (print, FPI_PRINT_RAW);
++  fpi_print_set_device_stored (print, TRUE);
++  g_object_set (print, "fpi-data", g_variant_new ("(uu)", gid, fid), NULL);
++}
++
++static FpPrint *
++print_new (FpDevice *dev, guint32 gid, guint32 fid)
++{
++  FpPrint *print = fp_print_new (dev);
++
++  print_set_id (print, gid, fid);
++  return print;
++}
++
++static gboolean
++print_get_id (FpPrint *print, guint32 *gid, guint32 *fid)
++{
++  g_autoptr(GVariant) data = NULL;
++
++  g_object_get (print, "fpi-data", &data, NULL);
++  if (!data || !g_variant_is_of_type (data, G_VARIANT_TYPE ("(uu)")))
++    return FALSE;
++  g_variant_get (data, "(uu)", gid, fid);
++  return TRUE;
++}
++
++static gboolean
++print_is (FpPrint *print, guint32 gid, guint32 fid)
++{
++  guint32 g, f;
++
++  return print_get_id (print, &g, &f) && g == gid && f == fid;
++}
++
++/* What a failed touch means: a retry, or an error that ends the action. */
++static GError *
++sample_error (gint64 status)
++{
++  switch (status)
++    {
++    case GF_ERROR_ACQUIRED_PARTIAL:
++    case GF_ERROR_INVALID_FINGER_PRESS:
++      return fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
++
++    case GF_ERROR_ACQUIRED_IMAGER_DIRTY:
++      return fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
++                                       "The sensor is dirty, clean it and try again");
++
++    case GF_ERROR_FINGER_NOT_LEAVE:
++      return fpi_device_retry_new (FP_DEVICE_RETRY_REMOVE_FINGER);
++
++    case GF_ERROR_DUPLICATE_AREA:
++      return fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
++                                       "Same part of the finger as before, move it a little");
++
++    case GF_ERROR_DUPLICATE_FINGER:
++      return fpi_device_error_new (FP_DEVICE_ERROR_DATA_DUPLICATE);
++
++    case GF_ERROR_NO_SPACE:
++    case GF_ERROR_REACH_FINGERS_UPLIMIT:
++      return fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL);
++
++    default:
++      return fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
++                                       "The scan failed (%" G_GINT64_FORMAT "), try again",
++                                       status);
++    }
++}
++
++/* End enroll, verify or identify on the application's side. */
++static void
++disarm (FpiDeviceGoodixQsee *self)
++{
++  if (!self->armed)
++    return;
++  self->armed = FALSE;
++  gf_simple (self, GF_CMD_CANCEL);
++}
++
++static void
++action_fail (FpiDeviceGoodixQsee *self, GError *error)
++{
++  FpDevice *dev = FP_DEVICE (self);
++  FpiDeviceAction action = fpi_device_get_current_action (dev);
++
++  disarm (self);
++  if (action == FPI_DEVICE_ACTION_ENROLL)
++    {
++      fpi_device_enroll_complete (dev, NULL, error);
++    }
++  else if (action == FPI_DEVICE_ACTION_VERIFY)
++    {
++      fpi_device_verify_complete (dev, error);
++    }
++  else if (action == FPI_DEVICE_ACTION_IDENTIFY)
++    {
++      fpi_device_identify_complete (dev, error);
++    }
++  else
++    {
++      fp_warn ("%s", error->message);
++      g_error_free (error);
++    }
++}
++
++/* Enroll */
++
++static void
++enroll_done (FpiDeviceGoodixQsee *self, guint32 gid, guint32 fid)
++{
++  FpDevice *dev = FP_DEVICE (self);
++  GError *error = NULL;
++  guint8 pl[GF_SAVE_LEN] = { 0 };
++  FpPrint *print = NULL;
++
++  self->armed = FALSE;
++  put32 (pl, 0x60, gid);
++  put32 (pl, 0x64, fid);
++  if (!gf_command (self, GF_CMD_SAVE, "SAVE (is the TEE storage service running?)",
++                   pl, sizeof pl, &error))
++    {
++      gf_simple (self, GF_CMD_POST_ENROLL);
++      fpi_device_enroll_complete (dev, NULL, error);
++      return;
++    }
++  /* As the HAL does after a save: the application reloads the group. */
++  if (!gf_set_group (self, gid, &error))
++    {
++      fp_warn ("%s", error->message);
++      g_clear_error (&error);
++    }
++  gf_simple (self, GF_CMD_POST_ENROLL);
++
++  fp_info ("Enrolled finger %u of group %u", fid, gid);
++  fpi_device_get_enroll_data (dev, &print);
++  print_set_id (print, gid, fid);
++  fpi_device_enroll_complete (dev, g_object_ref (print), NULL);
++}
++
++static void
++enroll_sample (FpiDeviceGoodixQsee *self, gint64 status)
++{
++  FpDevice *dev = FP_DEVICE (self);
++  gint stages = fp_device_get_nr_enroll_stages (dev);
++  guint16 remaining;
++  gint stage;
++
++  if (status)
++    {
++      GError *error = sample_error (status);
++
++      if (error->domain == FP_DEVICE_RETRY)
++        fpi_device_enroll_progress (dev, self->enroll_stage, NULL, error);
++      else
++        action_fail (self, error);
++      return;
++    }
++
++  memcpy (&remaining, self->irq_buf + IRQ_REMAINING, 2);
++  remaining = GUINT16_FROM_LE (remaining);
++  stage = remaining ? CLAMP (stages - remaining, 0, stages - 1) : stages;
++  fp_dbg ("Enroll sample, %u more wanted", remaining);
++  if (stage <= self->enroll_stage)
++    {
++      fpi_device_enroll_progress (dev, self->enroll_stage, NULL,
++                                  fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
++      return;
++    }
++  self->enroll_stage = stage;
++  fpi_device_enroll_progress (dev, stage, NULL, NULL);
++  if (!remaining)
++    enroll_done (self, get32 (self->irq_buf, IRQ_GID), get32 (self->irq_buf, IRQ_FID));
++}
++
++/* Verify and identify */
++
++static void
++match_result (FpiDeviceGoodixQsee *self, gint64 status)
++{
++  FpDevice *dev = FP_DEVICE (self);
++  gboolean verify = fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY;
++  guint32 gid = get32 (self->irq_buf, IRQ_GID), fid = get32 (self->irq_buf, IRQ_FID);
++
++  if (status == 0)
++    {
++      fp_dbg ("The application matched finger %u of group %u", fid, gid);
++      if (verify)
++        {
++          FpPrint *print = NULL;
++
++          fpi_device_get_verify_data (dev, &print);
++          fpi_device_verify_report (dev,
++                                    print_is (print, gid, fid) ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
++                                    print_new (dev, gid, fid), NULL);
++        }
++      else
++        {
++          GPtrArray *prints = NULL;
++          FpPrint *match = NULL;
++
++          fpi_device_get_identify_data (dev, &prints);
++          for (guint i = 0; i < prints->len && !match; i++)
++            if (print_is (g_ptr_array_index (prints, i), gid, fid))
++              match = g_ptr_array_index (prints, i);
++          fpi_device_identify_report (dev, match, print_new (dev, gid, fid), NULL);
++        }
++    }
++  else if (status == GF_ERROR_NOT_MATCH || status == GF_ERROR_MATCH_FAIL_AND_RETRY)
++    {
++      fp_dbg ("No match (%" G_GINT64_FORMAT ")", status);
++      if (verify)
++        fpi_device_verify_report (dev, FPI_MATCH_FAIL, NULL, NULL);
++      else
++        fpi_device_identify_report (dev, NULL, NULL, NULL);
++    }
++  else
++    {
++      GError *error = sample_error (status);
++
++      if (error->domain != FP_DEVICE_RETRY)
++        {
++          action_fail (self, error);
++          return;
++        }
++      if (verify)
++        fpi_device_verify_report (dev, FPI_MATCH_ERROR, NULL, error);
++      else
++        fpi_device_identify_report (dev, NULL, NULL, error);
++    }
++
++  disarm (self);
++  if (verify)
++    fpi_device_verify_complete (dev, NULL);
++  else
++    fpi_device_identify_complete (dev, NULL);
++}
++
++/* Interrupts */
++
++static gint64
++irq_invoke (FpiDeviceGoodixQsee *self, guint32 step, GError **error)
++{
++  gint64 st;
++
++  put32 (self->irq_buf, IRQ_STEP, step);
++  st = gf_invoke (self, 1, GF_CMD_IRQ, self->irq_buf, IRQ_LEN, error);
++  if (st)
++    put32 (self->irq_buf, IRQ_STEP, 0);
++  return st;
++}
++
++/*
++ * The operations whose finger down the HAL answers with "start polling":
++ * enroll 0, authenticate 1 (image) and 2 (screen off), FIDO 4, and a few
++ * test ones.
++ */
++static gboolean
++wants_image (guint32 op)
++{
++  switch (op)
++    {
++    case 0: case 1: case 2: case 4: case 27: case 28: case 32: case 33: case 34:
++      return TRUE;
++
++    default:
++      return FALSE;
++    }
++}
++
++static void
++handle_irq (FpiDeviceGoodixQsee *self)
++{
++  FpDevice *dev = FP_DEVICE (self);
++  FpiDeviceAction action;
++  GError *error = NULL;
++  guint8 *b = self->irq_buf;
++  guint32 type, op;
++  gint64 st;
++
++  memset (b, 0, IRQ_LEN);
++  put32 (b, 0x367e1, 0x02000000);
++  put32 (b, 0x36810, 0x200);
++  st = irq_invoke (self, 1, &error);
++  if (st >= 0 && get32 (b, IRQ_STEP) == 4)
++    st = irq_invoke (self, 4, &error);
++  if (st >= 0 && get32 (b, IRQ_STEP) == 5)
++    st = irq_invoke (self, 5, &error);
++  if (st < 0)
++    {
++      action_fail (self, error);
++      return;
++    }
++  type = get32 (b, IRQ_TYPE);
++  op = get32 (b, IRQ_OP);
++  fp_dbg ("Interrupt: status %" G_GINT64_FORMAT ", type 0x%x, operation %u, step %u",
++          st, type, op, get32 (b, IRQ_STEP));
++  if (type & IRQ_RESET)
++    fp_dbg ("The sensor was reset");
++
++  /* Outside enroll and match the interrupt only needs to be serviced. */
++  if (!self->armed)
++    return;
++
++  if (type & IRQ_FINGER_DOWN)
++    {
++      fpi_device_report_finger_status_changes (dev, FP_FINGER_STATUS_PRESENT, FP_FINGER_STATUS_NONE);
++      if (wants_image (op))
++        {
++          ioctl (self->gf_fd, GF_IOC_DISABLE_IRQ);
++          st = irq_invoke (self, 2, &error);
++          ioctl (self->gf_fd, GF_IOC_ENABLE_IRQ);
++          if (st < 0)
++            {
++              action_fail (self, error);
++              return;
++            }
++          type = get32 (b, IRQ_TYPE);
++          fp_dbg ("Image: status %" G_GINT64_FORMAT ", type 0x%x", st, type);
++        }
++    }
++  if (type & IRQ_FINGER_UP)
++    fpi_device_report_finger_status_changes (dev, FP_FINGER_STATUS_NONE, FP_FINGER_STATUS_PRESENT);
++
++  if (!(type & IRQ_IMAGE))
++    return;
++  action = fpi_device_get_current_action (dev);
++  if (action == FPI_DEVICE_ACTION_ENROLL)
++    enroll_sample (self, st);
++  else if (action == FPI_DEVICE_ACTION_VERIFY || action == FPI_DEVICE_ACTION_IDENTIFY)
++    match_result (self, st);
++}
++
++static gboolean
++netlink_cb (gint fd, GIOCondition condition, gpointer user_data)
++{
++  FpiDeviceGoodixQsee *self = user_data;
++  union
++  {
++    struct nlmsghdr h;
++    char            buf[256];
++  } m;
++
++  for (;;)
++    {
++      ssize_t n = recv (fd, &m, sizeof m, 0);
++
++      if (n < 0)
++        {
++          if (errno == EINTR)
++            continue;
++          if (errno != EAGAIN) /* EWOULDBLOCK on Linux */
++            fp_warn ("Sensor interrupts: %s", g_strerror (errno));
++          break;
++        }
++      if (n >= (ssize_t) NLMSG_HDRLEN + 1 &&
++          ((guint8 *) NLMSG_DATA (&m.h))[0] == GF_NET_EVENT_IRQ)
++        handle_irq (self);
++    }
++  return G_SOURCE_CONTINUE;
++}
++
++/*
++ * goodix_fp_spi sends one netlink message per interrupt to the port that
++ * registered last, by sending it any message.
++ */
++static gboolean
++netlink_up (FpiDeviceGoodixQsee *self, GError **error)
++{
++  struct sockaddr_nl me = { .nl_family = AF_NETLINK };
++  struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
++  socklen_t me_len = sizeof me;
++  struct
++  {
++    struct nlmsghdr h;
++    char            data[16];
++  } m = { 0 };
++  guint8 proto = 0;
++
++  if (ioctl (self->gf_fd, GF_IOC_INIT, &proto))
++    fp_warn ("GF_IOC_INIT: %s", g_strerror (errno));
++  self->nl_fd = socket (AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK,
++                        proto ? proto : GF_NETLINK_PROTO);
++  if (self->nl_fd < 0 ||
++      bind (self->nl_fd, (struct sockaddr *) &me, sizeof me) ||
++      getsockname (self->nl_fd, (struct sockaddr *) &me, &me_len))
++    {
++      g_propagate_error (error, errno_error ("Sensor interrupts (netlink)"));
++      return FALSE;
++    }
++  m.h.nlmsg_len = NLMSG_LENGTH (sizeof m.data);
++  m.h.nlmsg_pid = me.nl_pid;
++  strcpy (m.data, "GF");
++  if (sendto (self->nl_fd, &m, m.h.nlmsg_len, 0, (struct sockaddr *) &kernel, sizeof kernel) < 0)
++    {
++      g_propagate_error (error, errno_error ("Registering for sensor interrupts"));
++      return FALSE;
++    }
++  return TRUE;
++}
++
++static void
++goodixqsee_down (FpiDeviceGoodixQsee *self)
++{
++  if (self->nl_watch)
++    g_source_remove (self->nl_watch);
++  self->nl_watch = 0;
++  if (self->gf_fd >= 0)
++    ioctl (self->gf_fd, GF_IOC_DISABLE_IRQ);
++  if (self->cli_fd >= 0)
++    {
++      struct tee_ioctl_close_session_arg arg = { .session = self->session };
++
++      ioctl (self->cli_fd, TEE_IOC_CLOSE_SESSION, &arg);
++      close (self->cli_fd);
++    }
++  /* The application is unloaded with this session. */
++  if (self->supp_fd >= 0)
++    close (self->supp_fd);
++  if (self->nl_fd >= 0)
++    close (self->nl_fd);
++  if (self->gf_fd >= 0)
++    {
++      ioctl (self->gf_fd, GF_IOC_DISABLE_POWER);
++      close (self->gf_fd);
++    }
++  self->gf_fd = self->nl_fd = self->supp_fd = self->cli_fd = -1;
++  self->armed = FALSE;
++  g_clear_pointer (&self->irq_buf, g_free);
++}
++
++/*
++ * As the HAL brings the sensor up: power and reset, load the application,
++ * DETECT_SENSOR, INIT and INIT_FINISHED with the interrupt off, the group.
++ */
++static gboolean
++goodixqsee_up (FpiDeviceGoodixQsee *self, GError **error)
++{
++  const gchar *path = fpi_device_get_udev_data (FP_DEVICE (self), FPI_DEVICE_UDEV_SUBTYPE_MISC);
++  guint8 detect[GF_DETECT_LEN] = { 0 }, init[GF_INIT_LEN] = { 0 }, fin[GF_INIT_FINISHED_LEN] = { 0 };
++  guint32 app_session;
++
++  self->gf_fd = open (path, O_RDWR | O_CLOEXEC);
++  if (self->gf_fd < 0)
++    {
++      g_propagate_error (error, errno_error (path));
++      return FALSE;
++    }
++  if (ioctl (self->gf_fd, GF_IOC_ENABLE_POWER))
++    fp_warn ("GF_IOC_ENABLE_POWER: %s", g_strerror (errno));
++  if (ioctl (self->gf_fd, GF_IOC_RESET))
++    fp_warn ("GF_IOC_RESET: %s", g_strerror (errno));
++  g_usleep (100 * 1000);
++  if (!netlink_up (self, error))
++    return FALSE;
++
++  self->supp_fd = open (TEE_SUPP_DEV, O_RDWR | O_CLOEXEC);
++  if (self->supp_fd < 0)
++    {
++      g_propagate_error (error, errno_error (TEE_SUPP_DEV));
++      return FALSE;
++    }
++  if (!tee_open_named (self->supp_fd, GOODIXQSEE_APP, &app_session, error))
++    return FALSE;
++  self->cli_fd = tee_open_client ();
++  if (self->cli_fd < 0)
++    {
++      g_propagate_error (error, errno_error ("QSEECOM TEE client device"));
++      return FALSE;
++    }
++  if (!tee_open_named (self->cli_fd, GOODIXQSEE_APP, &self->session, error))
++    return FALSE;
++
++  if (!gf_command (self, GF_CMD_DETECT_SENSOR, "DETECT_SENSOR", detect, sizeof detect, error))
++    return FALSE;
++  ioctl (self->gf_fd, GF_IOC_DISABLE_IRQ);
++  if (!gf_command (self, GF_CMD_INIT, "INIT", init, sizeof init, error) ||
++      !gf_command (self, GF_CMD_INIT_FINISHED, "INIT_FINISHED", fin, sizeof fin, error) ||
++      !gf_set_group (self, GOODIXQSEE_GROUP, error))
++    return FALSE;
++
++  self->irq_buf = g_malloc0 (IRQ_LEN);
++  self->nl_watch = g_unix_fd_add (self->nl_fd, G_IO_IN, netlink_cb, self);
++  ioctl (self->gf_fd, GF_IOC_ENABLE_IRQ);
++  return TRUE;
++}
++
++/* FpDevice */
++
++static void
++dev_probe (FpDevice *dev)
++{
++  fpi_device_probe_complete (dev, "goodix_fp", NULL, NULL);
++}
++
++static void
++dev_open (FpDevice *dev)
++{
++  FpiDeviceGoodixQsee *self = FPI_DEVICE_GOODIXQSEE (dev);
++  GError *error = NULL;
++
++  self->token = 0;
++  if (!goodixqsee_up (self, &error))
++    goodixqsee_down (self);
++  fpi_device_open_complete (dev, error);
++}
++
++static void
++dev_close (FpDevice *dev)
++{
++  FpiDeviceGoodixQsee *self = FPI_DEVICE_GOODIXQSEE (dev);
++
++  disarm (self);
++  goodixqsee_down (self);
++  fpi_device_close_complete (dev, NULL);
++}
++
++/*
++ * PRE_ENROLL gives a challenge, ENROLL takes the group and a hw_auth_token for
++ * it. Then every touch is a sample; the image result says how many more the
++ * application wants, and when none, the template is saved.
++ */
++static void
++dev_enroll (FpDevice *dev)
++{
++  FpiDeviceGoodixQsee *self = FPI_DEVICE_GOODIXQSEE (dev);
++  guint8 pre[GF_PRE_ENROLL_LEN] = { 0 }, en[GF_ENROLL_LEN] = { 0 };
++  GError *error = NULL;
++  guint64 challenge;
++  gint64 st;
++
++  if (!gf_command (self, GF_CMD_PRE_ENROLL, "PRE_ENROLL", pre, sizeof pre, &error))
++    {
++      fpi_device_enroll_complete (dev, NULL, error);
++      return;
++    }
++  memcpy (&challenge, pre + 0x60, 8);
++  put32 (en, 0x60, GOODIXQSEE_GROUP);
++  make_token (en + 0x69, GUINT64_FROM_LE (challenge));
++  st = gf_invoke (self, 1, GF_CMD_ENROLL, en, sizeof en, &error);
++  if (st)
++    {
++      if (st > 0)
++        error = (st == GF_ERROR_NO_SPACE || st == GF_ERROR_REACH_FINGERS_UPLIMIT) ?
++                fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL) :
++                fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                          "ENROLL: the sensor's application answered %" G_GINT64_FORMAT, st);
++      gf_simple (self, GF_CMD_POST_ENROLL);
++      fpi_device_enroll_complete (dev, NULL, error);
++      return;
++    }
++  self->armed = TRUE;
++  self->enroll_stage = 0;
++  fpi_device_report_finger_status_changes (dev, FP_FINGER_STATUS_NEEDED, FP_FINGER_STATUS_NONE);
++}
++
++/*
++ * The HAL tells the application when the screen goes on and off; with the
++ * screen off it authenticates in another mode. So SCREEN_ON first, then
++ * AUTHENTICATE for the group (operation id 0, and -1 at +0x70 as the HAL).
++ */
++static void
++dev_verify_identify (FpDevice *dev)
++{
++  FpiDeviceGoodixQsee *self = FPI_DEVICE_GOODIXQSEE (dev);
++  guint8 pl[GF_AUTHENTICATE_LEN] = { 0 };
++  GError *error = NULL;
++
++  gf_simple (self, GF_CMD_SCREEN_ON);
++  put32 (pl, 0x60, GOODIXQSEE_GROUP);
++  put32 (pl, 0x70, 0xffffffff);
++  if (!gf_command (self, GF_CMD_AUTHENTICATE, "AUTHENTICATE", pl, sizeof pl, &error))
++    {
++      if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY)
++        fpi_device_verify_complete (dev, error);
++      else
++        fpi_device_identify_complete (dev, error);
++      return;
++    }
++  self->armed = TRUE;
++  fpi_device_report_finger_status_changes (dev, FP_FINGER_STATUS_NEEDED, FP_FINGER_STATUS_NONE);
++}
++
++static void
++dev_list (FpDevice *dev)
++{
++  FpiDeviceGoodixQsee *self = FPI_DEVICE_GOODIXQSEE (dev);
++  guint32 gids[GF_MAX_FINGERS], fids[GF_MAX_FINGERS];
++  GPtrArray *prints;
++  GError *error = NULL;
++  guint n;
++
++  if (!gf_enumerate (self, gids, fids, &n, &error))
++    {
++      fpi_device_list_complete (dev, NULL, error);
++      return;
++    }
++  prints = g_ptr_array_new_with_free_func (g_object_unref);
++  for (guint i = 0; i < n; i++)
++    g_ptr_array_add (prints, g_object_ref_sink (print_new (dev, gids[i], fids[i])));
++  fpi_device_list_complete (dev, prints, NULL);
++}
++
++static void
++dev_delete (FpDevice *dev)
++{
++  FpiDeviceGoodixQsee *self = FPI_DEVICE_GOODIXQSEE (dev);
++  FpPrint *print = NULL;
++  GError *error = NULL;
++  guint32 gid, fid;
++  guint removed = 0;
++
++  fpi_device_get_delete_data (dev, &print);
++  if (!print_get_id (print, &gid, &fid))
++    {
++      fpi_device_delete_complete (dev, fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
++      return;
++    }
++  if (gf_remove (self, gid, fid, &removed, &error) && !removed)
++    error = fpi_device_error_new (FP_DEVICE_ERROR_DATA_NOT_FOUND);
++  fpi_device_delete_complete (dev, error);
++}
++
++static void
++dev_clear_storage (FpDevice *dev)
++{
++  FpiDeviceGoodixQsee *self = FPI_DEVICE_GOODIXQSEE (dev);
++  guint32 gids[GF_MAX_FINGERS], fids[GF_MAX_FINGERS];
++  GError *error = NULL;
++  guint n, removed;
++
++  if (gf_enumerate (self, gids, fids, &n, &error))
++    for (guint i = 0; i < n && !error; i++)
++      gf_remove (self, gids[i], fids[i], &removed, &error);
++  fpi_device_clear_storage_complete (dev, error);
++}
++
++static void
++dev_cancel (FpDevice *dev)
++{
++  action_fail (FPI_DEVICE_GOODIXQSEE (dev),
++               g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "Cancelled"));
++}
++
++/*
++ * The sensor's interrupt wakes the system, and the application keeps waiting
++ * for the finger across a suspend: nothing to do.
++ */
++static void
++dev_suspend (FpDevice *dev)
++{
++  fpi_device_suspend_complete (dev, NULL);
++}
++
++static void
++dev_resume (FpDevice *dev)
++{
++  fpi_device_resume_complete (dev, NULL);
++}
++
++static void
++fpi_device_goodixqsee_init (FpiDeviceGoodixQsee *self)
++{
++  self->gf_fd = self->nl_fd = self->supp_fd = self->cli_fd = -1;
++}
++
++static void
++fpi_device_goodixqsee_finalize (GObject *object)
++{
++  goodixqsee_down (FPI_DEVICE_GOODIXQSEE (object));
++  G_OBJECT_CLASS (fpi_device_goodixqsee_parent_class)->finalize (object);
++}
++
++static const FpIdEntry id_table[] = {
++  { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_MISC, .misc_name = "goodix_fp" },
++  { .udev_types = 0 }
++};
++
++static void
++fpi_device_goodixqsee_class_init (FpiDeviceGoodixQseeClass *klass)
++{
++  FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
++  GObjectClass *object_class = G_OBJECT_CLASS (klass);
++
++  object_class->finalize = fpi_device_goodixqsee_finalize;
++
++  dev_class->id = FP_COMPONENT;
++  dev_class->full_name = "Goodix fingerprint sensor in Qualcomm TrustZone";
++  dev_class->type = FP_DEVICE_TYPE_UDEV;
++  dev_class->id_table = id_table;
++  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
++  dev_class->nr_enroll_stages = GOODIXQSEE_ENROLL_SAMPLES;
++  dev_class->temp_hot_seconds = -1;
++
++  dev_class->probe = dev_probe;
++  dev_class->open = dev_open;
++  dev_class->close = dev_close;
++  dev_class->enroll = dev_enroll;
++  dev_class->verify = dev_verify_identify;
++  dev_class->identify = dev_verify_identify;
++  dev_class->list = dev_list;
++  dev_class->delete = dev_delete;
++  dev_class->clear_storage = dev_clear_storage;
++  dev_class->cancel = dev_cancel;
++  dev_class->suspend = dev_suspend;
++  dev_class->resume = dev_resume;
++
++  fpi_device_class_auto_initialize_features (dev_class);
++  dev_class->features |= FP_DEVICE_FEATURE_DUPLICATES_CHECK;
++}
+diff --git a/libfprint/meson.build b/libfprint/meson.build
+index 0ca1767..9dd44d6 100644
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -153,6 +153,8 @@ driver_sources = {
+         [ 'drivers/realtek/realtek.c' ],
+     'focaltech_moc' :
+         [ 'drivers/focaltech_moc/focaltech_moc.c' ],
++    'goodixqsee' :
++        [ 'drivers/goodixqsee/goodixqsee.c' ],
+ }
+ 
+ helper_sources = {
+diff --git a/meson.build b/meson.build
+index baafa19..7940946 100644
+--- a/meson.build
++++ b/meson.build
+@@ -150,8 +150,13 @@ spi_drivers = [
+     'elanspi'
+ ]
+ 
++# Sensors run by a trusted application through the Linux TEE subsystem
++tee_drivers = [
++    'goodixqsee'
++]
++
+ if have_spi
+-    default_drivers += spi_drivers
++    default_drivers += spi_drivers + tee_drivers
+ endif
+ 
+ # FIXME: All the drivers should be fixed by adjusting the byte order.
+@@ -168,6 +173,7 @@ endian_independent_drivers = virtual_drivers + [
+     'elanmoc',
+     'etes603',
+     'focaltech_moc',
++    'goodixqsee',
+     'nb1010',
+     'realtek',
+     'synaptics',
+@@ -191,14 +197,14 @@ if drivers == [ 'default' ]
+ endif
+ 
+ enabled_spi_drivers = []
+-foreach driver : spi_drivers
++foreach driver : spi_drivers + tee_drivers
+     if driver in drivers
+         enabled_spi_drivers += driver
+     endif
+ endforeach
+ 
+ if enabled_spi_drivers.length() > 0 and not have_spi
+-    error('SPI drivers @0@ are not supported'.format(enabled_spi_drivers))
++    error('Drivers @0@ need Linux'.format(enabled_spi_drivers))
+ endif
+ 
+ driver_helper_mapping = {
+@@ -211,6 +217,7 @@ driver_helper_mapping = {
+     'aes4000' : [ 'aeslib', 'aes3k' ],
+     'uru4000' : [ 'openssl' ],
+     'elanspi' : [ 'udev' ],
++    'goodixqsee' : [ 'udev' ],
+     'virtual_image'          : [ 'virtual' ],
+     'virtual_device'         : [ 'virtual' ],
+     'virtual_device_storage' : [ 'virtual' ],
+-- 
+2.56.1
+

@@ -1,0 +1,69 @@
+# Forked from Alpine: the goodixqsee driver (Goodix GF3208 behind the
+# goodixfp TrustZone application, Xiaomi Redmi Note 6 Pro)
+# Contributor: Timo Teräs <timo.teras@iki.fi>
+# Contributor: Jakub Jirutka <jakub@jirutka.cz>
+# Maintainer: Timo Teräs <timo.teras@iki.fi>
+pkgname=libfprint
+pkgver=1.94.9
+pkgrel=100
+pkgdesc="Library for fingerprint readers"
+url="https://fprint.freedesktop.org/"
+arch="all"
+license="LGPL-2.1-or-later"
+makedepends="
+	eudev-dev
+	glib-dev
+	gobject-introspection-dev
+	libgudev-dev
+	libgusb-dev
+	meson
+	openssl-dev
+	pixman-dev
+	"
+checkdepends="
+	py3-cairo
+	py3-gobject3
+	umockdev
+	"
+subpackages="$pkgname-dev $pkgname-udev"
+source="https://gitlab.freedesktop.org/libfprint/libfprint/-/archive/v$pkgver/libfprint-v$pkgver.tar.gz
+	hack-generate-rules-instead-of-hwdb.patch
+	0001-device-misc-character-devices.patch
+	0002-goodixqsee.patch
+	"
+builddir="$srcdir/$pkgname-v$pkgver"
+
+build() {
+	abuild-meson \
+		-Dgtk-examples=false \
+		-Ddoc=false \
+		-Dudev_hwdb=disabled \
+		-Dudev_rules=enabled \
+		-Dinstalled-tests=false \
+		output
+	meson compile -C output
+
+	# See comment in hack-generate-rules-instead-of-hwdb.patch.
+	HACK_GEN_RULES=1 ./output/libfprint/fprint-list-udev-hwdb > 60-fprint-autosuspend.rules
+}
+
+check() {
+	# metainfo-validate (suite data) fails when appstreamcli cannot reach the
+	# URLs in the metainfo; udev-hwdb is the other test of that suite
+	meson test -C output --print-errorlogs --no-stdsplit --timeout-multiplier 5 \
+		--no-suite data
+	meson test -C output --print-errorlogs --no-stdsplit udev-hwdb
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install -C output --no-rebuild
+
+	install -Dm644 60-fprint-autosuspend.rules -t "$pkgdir"/usr/lib/udev/rules.d/
+}
+
+sha512sums="
+f8debcc1277e6112ed450c04a40cf6113afd7b38377b3fd259bedb1f553b29db758f3519491940bf9cd4ade0f8e70b68040d5bef4c8dbf5f7c2afc1802086397  libfprint-v1.94.9.tar.gz
+5997cb0e3bfc0f625a0803d2d59fa55ce34baf7aee7c4fb3d82c74ea680d916a4e1294bbaf97a4567053672f1115d51f2a8b887927af063e2750e6a0e40d8d64  hack-generate-rules-instead-of-hwdb.patch
+744f1c0e288d8c68bc75301ad09a7bd7db2c412e6ef734a097dd8fbb2c3c4dbe00f1ff6accd1d7a8aa3c69c24d386f00a911b51ab0a9af87b1954ba086e1121c  0001-device-misc-character-devices.patch
+62966362d0810f74698edadf213aef6a39ed8c9c452342a9a2d3c461273d682e63f5475c9d95ec40777ba8618814d4cd0e01413b07a866c699bb4b24d333f27a  0002-goodixqsee.patch
+"
