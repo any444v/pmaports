@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+
+supervisor=supervise-daemon
+
+name="qseefs"
+description="File services for QSEE trusted applications (fingerprint templates)"
+
+command="/usr/sbin/qseefs"
+command_args="-q"
+error_log="/var/log/qseefs.log"
+
+depend() {
+	need localmount
+	after modules
+}

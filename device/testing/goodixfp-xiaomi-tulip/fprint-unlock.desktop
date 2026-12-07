@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Fingerprint unlock
+Comment=Unlock the lock screen with an enrolled finger
+Exec=/usr/libexec/fprint-unlock
+NoDisplay=true
+OnlyShowIn=Phosh;
+X-GNOME-AutoRestart=true

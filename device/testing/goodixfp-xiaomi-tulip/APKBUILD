@@ -1,0 +1,40 @@
+pkgname=goodixfp-xiaomi-tulip
+pkgver=1
+pkgrel=0
+pkgdesc="Xiaomi Redmi Note 6 Pro: fingerprint sensor storage service and lock screen unlock"
+url="https://postmarketos.org"
+arch="aarch64"
+license="GPL-2.0-or-later"
+depends="fprintd libfprint>=1.94.9-r100"
+makedepends="glib-dev linux-headers"
+install="$pkgname.post-install"
+options="!check"
+source="
+	fprint-unlock.c
+	fprint-unlock.desktop
+	qseefs.c
+	qseefs.initd
+	"
+builddir="$srcdir"
+
+build() {
+	${CC:-cc} $CFLAGS -Wall -Wextra $LDFLAGS -o qseefs qseefs.c
+	# shellcheck disable=SC2046
+	${CC:-cc} $CFLAGS -Wall -Wextra -Wno-unused-parameter $LDFLAGS \
+		-o fprint-unlock fprint-unlock.c $(pkg-config --cflags --libs gio-2.0)
+}
+
+package() {
+	install -Dm755 qseefs "$pkgdir"/usr/sbin/qseefs
+	install -Dm755 qseefs.initd "$pkgdir"/etc/init.d/qseefs
+	install -Dm755 fprint-unlock "$pkgdir"/usr/libexec/fprint-unlock
+	install -Dm644 fprint-unlock.desktop \
+		"$pkgdir"/etc/xdg/autostart/fprint-unlock.desktop
+}
+
+sha512sums="
+ece690f4658f46aaa5ed4a37d1aa8f74c3fb262940c6173529177c64d97af80186252b570ba3623ee60262d958e454f201d27ecffc56eeb925f25f030254c8cb  fprint-unlock.c
+d4d89bac4b9c48a6ea9adbb4c5bc09796bd2a181cb21c0482e64a886eed7bf7ff9f1289eea1bae840f7e3dd356ed9f4c5f84a9004eb31ff38b0ed257388e4806  fprint-unlock.desktop
+56f47a757061e0873135b8cbc3aebd41f2e38e6d140b2cd65b419fb340371c85e92cc4686f4ae055d95df956579aa76da83aa9ccfb88bf77fcef6517e7c3c0b4  qseefs.c
+e343956d1a1fed055156127f30f3c1dc2308efda44810ead46b03b82479852e2d468f73391da23e8707e6e7394750bbd7e18819db4bd957a3cc4b7995c812819  qseefs.initd
+"
