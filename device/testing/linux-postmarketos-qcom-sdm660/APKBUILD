@@ -31,9 +31,10 @@ makedepends="
 	"
 
 # sdm660-mainline sdm660-7.3.y (Linux $pkgver) with the tulip work: CPRh/OSM CPU frequency
-# scaling, micro-USB OTG, IPA v2.6L, ath10k fixes, q6voice call audio, torch, TAS2557;
+# scaling, micro-USB OTG, IPA v2.6L, ath10k fixes, q6voice call audio, torch, TAS2557,
+# charging, double tap to wake, the QSEECOM TEE driver and the Goodix fingerprint sensor;
 # branch tulip-7.3 of https://github.com/any444v/linux
-_commit="1ff3fa8e86fa7825e6a43fc038e2b104ab100793"
+_commit="190fca6ca7dd42b9da6c188a0eda5fca46901c1d"
 
 source="
 	linux-$_commit.tar.gz::https://github.com/any444v/linux/archive/$_commit.tar.gz
@@ -90,6 +91,6 @@ package() {
 }
 
 sha512sums="
-0  linux-1ff3fa8e86fa7825e6a43fc038e2b104ab100793.tar.gz
-9d90e37fd75042f83b7b6875c73e1795f2bc958af6847469cdab6100d5d276c09d1965775f39f5f24638e0787f17864e69edf9cab31f0568ed988111d94cb457  config-postmarketos-qcom-sdm660.aarch64
+81be3ef326d5b0e72d85c101ab29792bb05cedf47a841bcc00ce290064255bdbb398ddf49c451c33de647c9e8d2b5d46db4bdcebf6755f618401bbe8293567c2  linux-190fca6ca7dd42b9da6c188a0eda5fca46901c1d.tar.gz
+df6f68564874bde8f90e78bb7ba6386200514e981a8d2395bd74cb7a1019ed0afd7e9074356e050624c1f5f2196775b69d5ec10c1a87567a3aaf30c800646bf4  config-postmarketos-qcom-sdm660.aarch64
 "
