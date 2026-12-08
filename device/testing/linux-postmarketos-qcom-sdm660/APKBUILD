@@ -3,7 +3,7 @@ maintainer="Barnabas Czeman <barnabas.czeman@postmarketos.org>"
 _flavor="postmarketos-qcom-sdm660"
 pkgname=linux-$_flavor
 pkgver=7.3.6
-pkgrel=1
+pkgrel=2
 pkgdesc="Close to mainline linux kernel for Qualcomm Snapdragon 660 SoC"
 arch="aarch64"
 url="https://kernel.org/"
@@ -34,7 +34,7 @@ makedepends="
 # scaling, micro-USB OTG, IPA v2.6L, ath10k fixes, q6voice call audio, torch, TAS2557,
 # charging, double tap to wake, the QSEECOM TEE driver and the Goodix fingerprint sensor;
 # branch tulip-7.3 of https://github.com/any444v/linux
-_commit="eb4265cd9f09cec3a6936cd98bc35d9ceffe2056"
+_commit="f792aaf7d392258bb76f98c858862fb620063c90"
 
 source="
 	linux-$_commit.tar.gz::https://github.com/any444v/linux/archive/$_commit.tar.gz
@@ -91,6 +91,6 @@ package() {
 }
 
 sha512sums="
-033f05ff01f4554c9ff19730923194742a7d32c8680b22d574d7fbb4697fb1d2ae3f06d079390ae26db08d46a35a47fcd17cb9f938e1d946304c04728de9401c  linux-eb4265cd9f09cec3a6936cd98bc35d9ceffe2056.tar.gz
+6a404d01aa16e841916b3f2a4f452e0ae12676b81ac9471695ab4f424f278e73396e117e608ab78559107426389ca5a4df9776de3d7458489bd4c80397caec5c  linux-f792aaf7d392258bb76f98c858862fb620063c90.tar.gz
 df6f68564874bde8f90e78bb7ba6386200514e981a8d2395bd74cb7a1019ed0afd7e9074356e050624c1f5f2196775b69d5ec10c1a87567a3aaf30c800646bf4  config-postmarketos-qcom-sdm660.aarch64
 "
